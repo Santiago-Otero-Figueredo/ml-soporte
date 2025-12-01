@@ -1,12 +1,18 @@
 import os
+import sys
+
 import json
 from setfit import SetFitModel
 from dotenv import load_dotenv
 
+from pathlib import Path; sys.path.append(str(Path(__file__).parent.parent.parent))
+
+from settings import MODEL_OUTPUT_PATH
+
 load_dotenv()
 
 # Configuración
-ruta_modelo = os.getenv('MODEL_OUTPUT_PATH', 'ml_modelo/mi_modelo_tickets')
+ruta_modelo = MODEL_OUTPUT_PATH
 
 # 1. CARGAR MODELO
 print(f"📂 Cargando cerebro desde: {ruta_modelo}")
@@ -28,7 +34,7 @@ except FileNotFoundError:
     exit()
 
 # 3. PROBAR
-texto_a_probar = "No me sale el boton para cargar mi documento"
+texto_a_probar = "El sistema no me deja registrar estudainte"
 print(f"\n📝 Analizando: '{texto_a_probar}'")
 
 # Predicción

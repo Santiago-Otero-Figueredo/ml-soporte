@@ -132,6 +132,47 @@ dmypy.json
 
 # Virtual environment / ambiente
 ambiente/
+venv/
+env/
+.venv/
+
+# ML Model artifacts
+models/trained/*.safetensors
+models/trained/*.bin
+models/trained/*.pkl
+models/checkpoints/
+*.pt
+*.pth
+
+# Data files (sensitive/large) - Solo contenido, no carpetas
+data/raw/*
+data/processed/*
+data/contacts/*
+!data/raw/README.md
+!data/processed/README.md
+!data/contacts/README.md
+
+# Models - Solo contenido, no carpetas
+models/trained/*
+models/checkpoints/*
+!models/trained/README.md
+!models/checkpoints/README.md
+
+# Archivos específicos de datos
+*.xlsx
+*.csv
+
+# ML specific
+__pycache__/
+*.pyc
+experiments/
+logs/
+
+# Environment variables
+.env
+
+# Old/deprecated files
 ml_modelo/
 checkpoints/
+ml_predicciones/
 

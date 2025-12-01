@@ -1,6 +1,7 @@
 """
 Freshdesk API Client - Exportar tickets a Excel
 """
+import sys
 
 import requests
 import os
@@ -11,8 +12,13 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from requests.auth import HTTPBasicAuth
 
+from pathlib import Path; sys.path.append(str(Path(__file__).parent.parent.parent))
+
+from settings import FRESHDESK_DOMAIN, FRESHDESK_API_KEY, CONTACTS_PATH, TICKETS_CLEAN_PATH, FECHA_INICIO, FECHA_FIN
+
 # Cargar variables de entorno desde .env
 load_dotenv()
+
 
 
 class FreshdeskAPIClient:
@@ -31,6 +37,64 @@ class FreshdeskAPIClient:
         self.base_url = f"https://{domain}/api/v2"
         self.auth = HTTPBasicAuth(api_key, 'x')
         self.headers = {"Content-Type": "application/json"}
+
+    def _clean_text(self, text: str) -> str:
+        """
+        Limpia el texto eliminando:
+        1. Encabezados de reenvío (Forwarded message).
+        2. Pies de página legales (Aviso Legal, Confidentiality Notice).
+        3. Markdown, URLs y Emojis.
+        """
+        import re
+
+        if not text or not isinstance(text, str):
+            return ""
+
+        # ==============================================================================
+        # 1. ELIMINAR ENCABEZADOS DE REENVÍO (NUEVO)
+        # ==============================================================================
+        # Detecta "---------- Forwarded message ---------" y borra hasta el final de los headers
+        text = re.sub(r'---------- Forwarded message ---------[\s\S]*?(Subject:|Asunto:).*?\n.*?\n', '', text, flags=re.IGNORECASE)
+        
+        # Detecta encabezados estilo Outlook: "De: ... Enviado el: ... Para: ..."
+        text = re.sub(r'De:.*?\nEnviado.*?:.*?\nPara:.*?\nAsunto:.*?\n', '', text, flags=re.IGNORECASE)
+
+        # ==============================================================================
+        # 2. ELIMINAR PIE DE PÁGINA LEGAL / DISCLAIMER (NUEVO)
+        # ==============================================================================
+        # Caso A: La línea de dos puntos larga ":::::::::::::::::::::::::::::" y todo lo que sigue
+        text = re.sub(r':{10,}[\s\S]*', '', text)
+
+        # Caso B: La frase "AVISO LEGAL:" y todo lo que sigue hasta el final del texto
+        text = re.sub(r'AVISO LEGAL:[\s\S]*', '', text, flags=re.IGNORECASE)
+        
+        # Caso C: La frase "Este mensaje y/o sus anexos son confidenciales" (común en Univalle) y todo lo que sigue
+        text = re.sub(r'Este mensaje y/o sus anexos son confidenciales[\s\S]*', '', text, flags=re.IGNORECASE)
+
+        # ==============================================================================
+        # 3. LIMPIEZA DE FORMATO (MARKDOWN, EMOJIS, ETC.)
+        # ==============================================================================
+        
+        # Eliminar imágenes Markdown ![texto](url)
+        text = re.sub(r'!\[.*?\]\(.*?\)', '', text)
+
+        # Eliminar URLs Markdown pero dejar el texto: [Google](http://google.com) -> Google
+        text = re.sub(r'\[([^\]]+)\]\(.*?\)', r'\1', text)
+
+        # Eliminar URLs crudas
+        text = re.sub(r'http[s]?://\S+', '', text)
+        text = re.sub(r'www\.\S+', '', text)
+
+        # Eliminar etiquetas HTML
+        text = re.sub(r'<[^>]+>', ' ', text)
+
+        # Eliminar Emojis y caracteres raros (Deja letras, números, tildes y puntuación)
+        text = re.sub(r'[^\w\s,.:;?!@#%\-áéíóúÁÉÍÓÚñÑüÜ]', '', text)
+
+        # Colapsar espacios múltiples y líneas vacías extra
+        text = re.sub(r'\s+', ' ', text).strip()
+
+        return text
 
     def _is_email_excluded(self, email: str, excluded_domains: list = None) -> bool:
         """
@@ -402,43 +466,41 @@ class FreshdeskAPIClient:
 
     def export_to_excel(self, tickets: list, contacts_dict: dict, filename: str, excluded_domains: list = []):
         """
-        Exporta los tickets a un archivo Excel filtrando por dominios excluidos
-
-        Args:
-            tickets: Lista de tickets
-            contacts_dict: Diccionario de contactos con requester_id como clave
-            filename: Nombre del archivo de salida
-            excluded_domains: Lista de dominios a excluir del Email Solicitante
+        Exporta los tickets a un archivo Excel filtrando por dominios excluidos, N/A y limpiando texto.
         """
         try:
-            # Si no se proporciona diccionario de contactos, inicializar vacío
             if contacts_dict is None:
                 contacts_dict = {}
 
-            # Dominios por defecto si no se especifican
-            if excluded_domains is None:
-                excluded_domains = ['freshdesk', 'sentry', 'mail.rollbar', 'rollbar']
+            # ==============================================================================
+            # LISTA MAESTRA DE BLOQUEO (Agrega aquí nuevos dominios en el futuro)
+            # ==============================================================================
+            default_exclusions = [
+                'freshdesk', 'sentry', 'rollbar', 'mail.rollbar', 'mailjet',  # Técnicos
+                'danalyticspro.co',                                           # Interno
+                'anthropic', 'claude',                                        # IA / Bots
+                'communication.microsoft', 'github', 'freshworks',            # Notificaciones
+                'cursowebinario', 'email.vidiq', 'icloud'                     # Spam / Personales
+            ]
+
+            # Si el usuario pasa una lista vacía o None, usamos la por defecto.
+            # Si pasa una lista, la combinamos con la nuestra para no perder reglas.
+            if not excluded_domains:
+                excluded_domains = default_exclusions
+            else:
+                excluded_domains = list(set(excluded_domains + default_exclusions))
 
             # Crear directorio si no existe
             directory = os.path.dirname(filename)
             if directory and not os.path.exists(directory):
                 os.makedirs(directory)
-                print(f"Directorio creado: {directory}")
 
-            # Crear workbook y hoja
             wb = Workbook()
             ws = wb.active
             ws.title = "Tickets"
 
-            # Definir mapeos de estado y prioridad
-            status_map = {2: "Open", 3: "Pending", 4: "Resolved", 5: "Closed"}
-            priority_map = {1: "Low", 2: "Medium", 3: "High", 4: "Urgent"}
-            source_map = {1: "Email", 2: "Portal", 3: "Phone", 4: "Chat", 5: "Feedback Widget", 6: "Outbound Email"}
-
-            # Crear encabezados con las columnas requeridas
-            headers = [
-                "Asunto", "Email Solicitante", "Consulta del usuario", "Etiquetas"
-            ]
+            # Encabezados
+            headers = ["Asunto", "Email Solicitante", "Consulta del usuario", "Etiquetas"]
             ws.append(headers)
 
             # Estilo para encabezados
@@ -451,42 +513,60 @@ class FreshdeskAPIClient:
                 cell.fill = header_fill
                 cell.alignment = header_alignment
 
-            # Agregar datos de tickets con las columnas requeridas
             tickets_excluidos = 0
+            
+            # --- PROCESAMIENTO DE TICKETS ---
             for ticket in tickets:
                 subject = ticket.get('subject', '')
 
-                # Obtener email del solicitante desde el diccionario de contactos
+                # Obtener email
                 requester_id = ticket.get('requester_id', 'N/A')
                 requester_email = ticket.get('email', 'N/A')
+                
+                # Intentar recuperar email desde el diccionario de contactos si falta
                 if requester_email == 'N/A' and requester_id != 'N/A' and requester_id in contacts_dict:
                     requester_email = contacts_dict[requester_id]
 
-                # Filtrar tickets con emails de dominios excluidos
+                # ==============================================================================
+                # 1. FILTROS DE EXCLUSIÓN (Actualizado con tu lista nueva)
+                # ==============================================================================
+                
+                # A) Si el correo es "N/A" -> Saltar
+                if requester_email == 'N/A':
+                    tickets_excluidos += 1
+                    continue
+
+                # B) Verificar si el correo contiene alguna palabra prohibida
+                # (Usa la función _is_email_excluded que ya tienes en tu clase)
                 if self._is_email_excluded(requester_email, excluded_domains):
                     tickets_excluidos += 1
                     continue
 
-                # Descripción
+                # ==============================================================================
+                # 2. LIMPIEZA DE DESCRIPCIÓN
+                # ==============================================================================
                 description = ticket.get('description_text') or ticket.get('description', '')
+                
+                # Aplicamos la limpieza de texto (Markdown, Emojis, AVISO LEGAL, etc.)
+                description = self._clean_text(description)
 
-                # Etiquetas - filtrar Unal, Univalle y Rollbar, reemplazar dexia y Éxito Académico
+                # ==============================================================================
+
+                # Procesar etiquetas
                 tags = ticket.get('tags', [])
                 filtered_tags = []
                 for tag in tags:
-                    # Saltar etiquetas que contengan Unal, Univalle o Rollbar
-                    if 'unal' in tag.lower() or 'univalle' in tag.lower() or 'rollbar' in tag.lower():
+                    tag_lower = tag.lower().strip()
+                    if 'unal' in tag_lower or 'univalle' in tag_lower or 'externado' in tag_lower or 'rollbar' in tag_lower:
                         continue
-                    # Reemplazar dexia y Éxito Académico por Academic Success
-                    if 'dexia' in tag.lower() or 'éxito académico' in tag.lower():
+                    if 'dexia' in tag_lower or 'éxito académico' in tag_lower or 'éxito academico' in tag_lower or 'exito académico' in tag_lower or 'exito acadéeico' in tag_lower:
                         filtered_tags.append('Academic Success')
-                    # Reemplazar curiculo y curriculo por Curiculo
-                    elif 'curiculo' in tag.lower() or 'curriculo' in tag.lower():
-                        filtered_tags.append('Curiculo')
+                    elif 'curiculo' in tag_lower or 'curriculo' in tag_lower or 'currículo' in tag_lower:
+                        filtered_tags.append('Curriculo')
                     else:
                         filtered_tags.append(tag)
 
-                # Remover duplicados mientras se mantiene el orden
+                # Remover duplicados
                 seen = set()
                 unique_tags = []
                 for tag in filtered_tags:
@@ -496,32 +576,30 @@ class FreshdeskAPIClient:
 
                 tags_str = ', '.join(unique_tags) if unique_tags else 'Sin etiquetas'
 
-                ws.append([
-                    subject, requester_email, description, tags_str
-                ])
+                # Agregar fila al Excel
+                ws.append([subject, requester_email, description, tags_str])
 
-            # Ajustar ancho de columnas automáticamente
+            # Ajustar ancho de columnas
             for col_num in range(1, len(headers) + 1):
-                ws.column_dimensions[get_column_letter(col_num)].width = 18
+                ws.column_dimensions[get_column_letter(col_num)].width = 25
 
-            # Alinear contenido
+            # Alinear celdas
             for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
                 for cell in row:
                     cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
-            # Guardar archivo
             wb.save(filename)
+            
             tickets_incluidos = len(tickets) - tickets_excluidos
             print(f"Tickets exportados a {filename}")
-            print(f"  Total obtenido: {len(tickets)}")
-            print(f"  Excluidos por dominio: {tickets_excluidos}")
+            print(f"  Total procesado: {len(tickets)}")
+            print(f"  Excluidos: {tickets_excluidos}")
             print(f"  Incluidos en Excel: {tickets_incluidos}")
             return filename
 
         except Exception as e:
             print(f"Error al exportar tickets a Excel: {e}")
             return None
-
 
 def main(fecha_inicio: str = None, fecha_fin: str = None, excluded_domains: list = None):
     """
@@ -536,11 +614,9 @@ def main(fecha_inicio: str = None, fecha_fin: str = None, excluded_domains: list
                          Por defecto: ['freshdesk.com', 'sentry.com', 'mail.rollbar.com']
     """
 
-    # Configuración desde variables de entorno
-    FRESHDESK_DOMAIN = os.getenv('FRESHDESK_DOMAIN', 'danalytics.freshdesk.com')
-    FRESHDESK_API_KEY = os.getenv('FRESHDESK_API_KEY', '0G14GdDzGCHpes14nhky')
-    CONTACTS_CSV_PATH = os.getenv('CONTACTS_CSV_PATH', './contactos.csv')
-    TICKETS_XLSX_PATH = os.getenv('TICKETS_XLSX_PATH', './tickets_limpios.xlsx')
+    # Configuración desde settings
+    CONTACTS_CSV_PATH = CONTACTS_PATH
+    TICKETS_XLSX_PATH = TICKETS_CLEAN_PATH
 
     print("=== GENERANDO REPORTE DE TICKETS FRESHDESK ===\n")
 
@@ -586,4 +662,12 @@ def main(fecha_inicio: str = None, fecha_fin: str = None, excluded_domains: list
 
 
 if __name__ == "__main__":
-    main('2025-01-01')  # Puedes ajustar las fechas aquí
+    # Configuración de fechas desde settings
+    fecha_inicio = FECHA_INICIO
+    fecha_fin = FECHA_FIN
+    
+    print(f"📅 Configuración de fechas:")
+    print(f"   Inicio: {fecha_inicio}")
+    print(f"   Fin: {fecha_fin or 'Sin límite'}")
+    
+    main(fecha_inicio=fecha_inicio, fecha_fin=fecha_fin)
