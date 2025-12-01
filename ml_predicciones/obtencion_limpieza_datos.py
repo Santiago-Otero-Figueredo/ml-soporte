@@ -3,10 +3,16 @@ Freshdesk API Client - Exportar tickets a Excel
 """
 
 import requests
+import os
+import csv
+from dotenv import load_dotenv
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from requests.auth import HTTPBasicAuth
+
+# Cargar variables de entorno desde .env
+load_dotenv()
 
 
 class FreshdeskAPIClient:
@@ -25,6 +31,27 @@ class FreshdeskAPIClient:
         self.base_url = f"https://{domain}/api/v2"
         self.auth = HTTPBasicAuth(api_key, 'x')
         self.headers = {"Content-Type": "application/json"}
+
+    def _is_email_excluded(self, email: str, excluded_domains: list = None) -> bool:
+        """
+        Verifica si un email pertenece a un dominio excluido
+
+        Args:
+            email: Dirección de correo a verificar
+            excluded_domains: Lista de dominios a excluir (ej: ['freshdesk.com', 'sentry.com'])
+
+        Returns:
+            True si el email debe ser excluido, False en caso contrario
+        """
+        if not excluded_domains or email == 'N/A':
+            return False
+
+        email_lower = email.lower()
+        for domain in excluded_domains:
+            domain_lower = domain.lower()
+            if domain_lower in email_lower:
+                return True
+        return False
 
     def count_ticket_responses(self, ticket_id: int) -> int:
         """
@@ -110,6 +137,58 @@ class FreshdeskAPIClient:
         except Exception as e:
             return 'N/A', 'N/A'
 
+    def _save_contacts_to_csv(self, contacts_dict: dict, filename):
+        """
+        Guarda el diccionario de contactos en un archivo CSV
+
+        Args:
+            contacts_dict: Diccionario {requester_id: email}
+            filename: Ruta del archivo CSV
+        """
+        try:
+            # Crear directorio si no existe
+            directory = os.path.dirname(filename)
+            if directory and not os.path.exists(directory):
+                os.makedirs(directory)
+
+            with open(filename, 'w', newline='', encoding='utf-8') as csvfile:
+                writer = csv.writer(csvfile)
+                writer.writerow(['requester_id', 'email'])
+                for requester_id, email in contacts_dict.items():
+                    writer.writerow([requester_id, email])
+
+            print(f"Contactos guardados en {filename}")
+        except Exception as e:
+            print(f"Error al guardar contactos: {e}")
+
+    def _load_contacts_from_csv(self, filename: str) -> dict:
+        """
+        Carga los contactos desde un archivo CSV
+
+        Args:
+            filename: Ruta del archivo CSV
+
+        Returns:
+            Diccionario {requester_id: email}
+        """
+        contacts_dict = {}
+        try:
+            if not os.path.exists(filename):
+                return contacts_dict
+
+            with open(filename, 'r', encoding='utf-8') as csvfile:
+                reader = csv.DictReader(csvfile)
+                for row in reader:
+                    requester_id = row['requester_id']
+                    email = row['email']
+                    contacts_dict[int(requester_id)] = email
+
+            print(f"Contactos cargados desde {filename} ({len(contacts_dict)} registros)")
+            return contacts_dict
+        except Exception as e:
+            print(f"Error al cargar contactos: {e}")
+            return contacts_dict
+
     def get_all_contacts(self, per_page: int = 100) -> dict:
         """
         Obtiene TODOS los contactos y devuelve un diccionario con requester_id como clave
@@ -168,29 +247,47 @@ class FreshdeskAPIClient:
         print(f"Total de contactos cargados: {len(contacts_dict)}")
         return contacts_dict
 
-    def get_all_tickets(self, per_page: int = 100) -> list:
+    def get_all_tickets(self, fecha_inicio: str = None, fecha_fin: str = None) -> list:
         """
-        Obtiene TODOS los tickets paginando automáticamente
-
-        Args:
-            per_page: Tickets por página (máximo 100)
-
-        Returns:
-            Lista con todos los tickets
+        Obtiene tickets desde una fecha inicial usando updated_since para saltar el limite de 30 dias.
         """
+        import time
+        from datetime import datetime
+
         all_tickets = []
         page = 1
+        per_page = 100
 
-        while True:
-            print(f"Obteniendo página {page}...")
+        print(f"Obteniendo todos los tickets...")
+
+        # ### CAMBIO IMPORTANTE 1: Preparar fecha para la API
+        # La API requiere formato ISO8601 (YYYY-MM-DDTHH:MM:SSZ)
+        api_updated_since = None
+        if fecha_inicio:
+            print(f"Filtrando por created_at >= {fecha_inicio}")
+            # Asumimos que si quieres tickets CREADOS desde X fecha,
+            # traemos tickets ACTUALIZADOS desde esa fecha (para que la API no corte a 30 días)
+            api_updated_since = f"{fecha_inicio}T00:00:00Z"
+
+        if fecha_fin:
+            print(f"Filtrando por created_at <= {fecha_fin}")
+        print()
+
+        try:
             url = f"{self.base_url}/tickets"
-            params = {
-                'page': page,
-                'per_page': per_page,
-                'include': 'description'
-            }
 
-            try:
+            while True:
+                params = {
+                    'page': page,
+                    'per_page': per_page,
+                    'include': 'description'
+                }
+
+                # ### CAMBIO IMPORTANTE 2: Inyectar el parámetro en la petición
+                # Si no ponemos esto, Freshdesk solo devuelve los últimos 30 días
+                if api_updated_since:
+                    params['updated_since'] = api_updated_since
+
                 response = requests.get(
                     url,
                     auth=self.auth,
@@ -199,42 +296,52 @@ class FreshdeskAPIClient:
                     timeout=10
                 )
 
-                # Verificar status code
-                if response.status_code == 401:
-                    print(f"Error 401: No autorizado. Verifica tu API Key.")
-                    print(f"URL: {url}")
-                    break
-                elif response.status_code == 403:
-                    print(f"Error 403: Acceso prohibido. Verifica los permisos de tu API Key.")
-                    break
-                elif response.status_code == 404:
-                    print(f"Error 404: Dominio no encontrado. Verifica que el dominio sea correcto: {self.domain}")
+                # Manejar errores
+                if response.status_code == 429:
+                    print("⚠️ Rate limit alcanzado, esperando 60s...")
+                    time.sleep(60)
+                    continue
+                elif response.status_code != 200:
+                    print(f"Error {response.status_code}: {response.text}")
                     break
 
-                response.raise_for_status()
                 data = response.json()
 
-                # Los tickets vienen como un array directo
                 if isinstance(data, list):
                     tickets_list = data
                 else:
-                    # Por si acaso, intentar obtener de una llave
                     tickets_list = data.get('tickets', [])
 
-                if not tickets_list or len(tickets_list) == 0:
-                    print(f"Página {page}: Sin tickets encontrados (fin de resultados)")
+                if not tickets_list:
                     break
 
-                print(f"Página {page}: {len(tickets_list)} tickets obtenidos")
-                all_tickets.extend(tickets_list)
+                # Filtrar por fecha de creación en memoria
+                for ticket in tickets_list:
+                    created_at = ticket.get('created_at', '')
+                    if created_at:
+                        fecha_creacion = created_at.split('T')[0]
+
+                        # Verificar si está dentro del rango
+                        if fecha_inicio and fecha_creacion < fecha_inicio:
+                            continue
+                        if fecha_fin and fecha_creacion > fecha_fin:
+                            continue
+
+                        all_tickets.append(ticket)
+
+                # ### CAMBIO IMPORTANTE 3: Control de paginación
+                # Si la API devuelve menos tickets de los pedidos, es la última página
+                if len(tickets_list) < per_page:
+                    print(f"Página {page}: {len(tickets_list)} tickets. Fin de paginación.")
+                    break
+
+                print(f"Página {page}: {len(tickets_list)} tickets obtenidos...")
                 page += 1
 
-            except requests.exceptions.RequestException as e:
-                print(f"Error de conexión: {e}")
-                break
-            except Exception as e:
-                print(f"Error inesperado: {e}")
-                break
+            print(f"\nTotal de tickets en rango: {len(all_tickets)}")
+
+        except Exception as e:
+            print(f"Error: {e}")
 
         return all_tickets
 
@@ -247,38 +354,10 @@ class FreshdeskAPIClient:
         """
         # Diccionario con descripciones en español
         descriptions = {
-            "ID": "ID único del ticket",
             "Asunto": "Asunto del ticket",
-            "Estado": "Estado del ticket (2: Abierto, 3: Pendiente, 4: Resuelto, 5: Cerrado)",
-            "Prioridad": "Prioridad del ticket (1: Baja, 2: Media, 3: Alta, 4: Urgente)",
-            "Tipo": "Categoría del ticket según el tipo de problema",
-            "Fuente": "Canal por el cual se creó el ticket (1: Email, 2: Portal, 3: Teléfono, 4: Chat, 5: Widget Feedback, 6: Email Saliente)",
             "Email Solicitante": "Dirección de correo del solicitante",
-            "Email Soporte": "Dirección de correo de soporte",
-            "Requester ID": "ID del usuario solicitante",
-            "Emails CC": "Dirección de correo agregada en el campo 'CC' del email del ticket",
-            "Emails Respuesta CC": "Dirección de correo agregada al responder al ticket",
-            "Emails Reenviados": "Dirección(es) de correo agregada(s) al reenviar el ticket",
-            "Etiquetas": "Etiquetas asociadas con el ticket",
-            "Grupo ID": "ID del grupo al que se asignó el ticket",
-            "Company ID": "ID de la empresa a la que pertenece el ticket",
-            "Producto ID": "ID del producto asociado al ticket",
-            "Creado": "Timestamp de creación del ticket",
-            "Actualizado": "Timestamp de última actualización del ticket",
-            "Vence": "Timestamp que indica cuándo debe resolverse el ticket",
-            "Primera Respuesta Vence": "Timestamp que indica cuándo vence el tiempo para primera respuesta",
-            "Escalado": "Indica si el ticket fue escalado por incumplimiento de tiempo de primera respuesta",
-            "Es Escalado": "Indica si el ticket ha sido escalado por cualquier motivo",
-            "Spam": "Indica si el ticket ha sido marcado como spam",
             "Consulta del usuario": "Contenido HTML del ticket (descripción)",
-            "Primera respuesta": "Contenido de la primera respuesta al ticket",
-            "Respuestas posteriores": "Contenido de todas las respuestas después de la primera",
-            "Total Respuestas adicionales": "Cantidad total de respuestas (excluyendo la solicitud inicial)",
-            "Campos Personalizados": "Pares clave-valor para nombres y valores de campos personalizados",
-            "Emails Ticket CC": "Dirección de correo agregada en el campo 'CC' del ticket",
-            "Emails Ticket BCC": "Dirección de correo agregada en el campo 'BCC' del ticket",
-            "Email Config ID": "ID de la configuración de correo usada para este ticket",
-            "Responder ID": "ID del agente asignado al ticket"
+            "Etiquetas": "Etiquetas asociadas con el ticket"
         }
 
         # Crear nueva hoja al inicio
@@ -321,18 +400,30 @@ class FreshdeskAPIClient:
         # Congelar la primera fila
         ws_desc.freeze_panes = 'A2'
 
-    def export_to_excel(self, tickets: list, contacts_dict: dict = None, filename: str = "tickets.xlsx"):
+    def export_to_excel(self, tickets: list, contacts_dict: dict, filename: str, excluded_domains: list = []):
         """
-        Exporta los tickets a un archivo Excel con TODOS los atributos disponibles
+        Exporta los tickets a un archivo Excel filtrando por dominios excluidos
 
         Args:
             tickets: Lista de tickets
+            contacts_dict: Diccionario de contactos con requester_id como clave
             filename: Nombre del archivo de salida
+            excluded_domains: Lista de dominios a excluir del Email Solicitante
         """
         try:
             # Si no se proporciona diccionario de contactos, inicializar vacío
             if contacts_dict is None:
                 contacts_dict = {}
+
+            # Dominios por defecto si no se especifican
+            if excluded_domains is None:
+                excluded_domains = ['freshdesk', 'sentry', 'mail.rollbar', 'rollbar']
+
+            # Crear directorio si no existe
+            directory = os.path.dirname(filename)
+            if directory and not os.path.exists(directory):
+                os.makedirs(directory)
+                print(f"Directorio creado: {directory}")
 
             # Crear workbook y hoja
             wb = Workbook()
@@ -344,16 +435,9 @@ class FreshdeskAPIClient:
             priority_map = {1: "Low", 2: "Medium", 3: "High", 4: "Urgent"}
             source_map = {1: "Email", 2: "Portal", 3: "Phone", 4: "Chat", 5: "Feedback Widget", 6: "Outbound Email"}
 
-            # Crear encabezados con TODOS los atributos
+            # Crear encabezados con las columnas requeridas
             headers = [
-                "ID", "Asunto", "Estado", "Prioridad", "Tipo", "Fuente",
-                "Email Solicitante", "Email Soporte", "Requester ID",
-                "Emails CC", "Emails Respuesta CC", "Emails Reenviados",
-                "Etiquetas", "Grupo ID", "Company ID", "Producto ID",
-                "Creado", "Actualizado", "Vence", "Primera Respuesta Vence",
-                "Escalado", "Es Escalado", "Spam", "Consulta del usuario",
-                "Primera respuesta", "Respuestas posteriores", "Total Respuestas adicionales", "Campos Personalizados", "Emails Ticket CC", "Emails Ticket BCC",
-                "Email Config ID", "Responder ID"
+                "Asunto", "Email Solicitante", "Consulta del usuario", "Etiquetas"
             ]
             ws.append(headers)
 
@@ -367,81 +451,53 @@ class FreshdeskAPIClient:
                 cell.fill = header_fill
                 cell.alignment = header_alignment
 
-            # Agregar datos de tickets con TODOS los atributos
+            # Agregar datos de tickets con las columnas requeridas
+            tickets_excluidos = 0
             for ticket in tickets:
-                # Atributos básicos
-                ticket_id = ticket.get('id', '')
                 subject = ticket.get('subject', '')
-                status = status_map.get(ticket.get('status'), 'Desconocido')
-                priority = priority_map.get(ticket.get('priority'), 'Desconocido')
-                type_ticket = ticket.get('type', '')
-                source = source_map.get(ticket.get('source'), 'Desconocido')
-
-                # Emails
-                requester_id = ticket.get('requester_id', 'N/A')
 
                 # Obtener email del solicitante desde el diccionario de contactos
+                requester_id = ticket.get('requester_id', 'N/A')
                 requester_email = ticket.get('email', 'N/A')
                 if requester_email == 'N/A' and requester_id != 'N/A' and requester_id in contacts_dict:
                     requester_email = contacts_dict[requester_id]
 
-                support_email = ticket.get('support_email', 'N/A')
-
-                # Emails CC y reenviados
-                cc_emails = ', '.join(ticket.get('cc_emails', [])) or 'N/A'
-                reply_cc_emails = ', '.join(ticket.get('reply_cc_emails', [])) or 'N/A'
-                fwd_emails = ', '.join(ticket.get('fwd_emails', [])) or 'N/A'
-
-                # Etiquetas
-                tags = ticket.get('tags', [])
-                tags_str = ', '.join(tags) if tags else 'Sin etiquetas'
-
-                # IDs de relaciones
-                group_id = ticket.get('group_id', 'N/A')
-                company_id = ticket.get('company_id', 'N/A')
-                product_id = ticket.get('product_id', 'N/A')
-
-                # Fechas
-                created_at = ticket.get('created_at', '')[:10] if ticket.get('created_at') else 'N/A'
-                updated_at = ticket.get('updated_at', '')[:10] if ticket.get('updated_at') else 'N/A'
-                due_by = ticket.get('due_by', '')[:10] if ticket.get('due_by') else 'N/A'
-                fr_due_by = ticket.get('fr_due_by', '')[:10] if ticket.get('fr_due_by') else 'N/A'
-
-                # Estados booleanos
-                fr_escalated = 'Sí' if ticket.get('fr_escalated') else 'No'
-                is_escalated = 'Sí' if ticket.get('is_escalated') else 'No'
-                spam = 'Sí' if ticket.get('spam') else 'No'
+                # Filtrar tickets con emails de dominios excluidos
+                if self._is_email_excluded(requester_email, excluded_domains):
+                    tickets_excluidos += 1
+                    continue
 
                 # Descripción
                 description = ticket.get('description_text') or ticket.get('description', '')
 
-                # Conversaciones (separadas en consulta inicial y respuestas)
-                consulta_inicial, respuestas = self.get_ticket_conversations(ticket_id)
+                # Etiquetas - filtrar Unal, Univalle y Rollbar, reemplazar dexia y Éxito Académico
+                tags = ticket.get('tags', [])
+                filtered_tags = []
+                for tag in tags:
+                    # Saltar etiquetas que contengan Unal, Univalle o Rollbar
+                    if 'unal' in tag.lower() or 'univalle' in tag.lower() or 'rollbar' in tag.lower():
+                        continue
+                    # Reemplazar dexia y Éxito Académico por Academic Success
+                    if 'dexia' in tag.lower() or 'éxito académico' in tag.lower():
+                        filtered_tags.append('Academic Success')
+                    # Reemplazar curiculo y curriculo por Curiculo
+                    elif 'curiculo' in tag.lower() or 'curriculo' in tag.lower():
+                        filtered_tags.append('Curiculo')
+                    else:
+                        filtered_tags.append(tag)
 
-                # Total de respuestas
-                total_respuestas = self.count_ticket_responses(ticket_id)
+                # Remover duplicados mientras se mantiene el orden
+                seen = set()
+                unique_tags = []
+                for tag in filtered_tags:
+                    if tag not in seen:
+                        unique_tags.append(tag)
+                        seen.add(tag)
 
-                # Campos personalizados
-                custom_fields = ticket.get('custom_fields', {})
-                custom_fields_str = str(custom_fields) if custom_fields else 'N/A'
-
-                # Emails adicionales
-                ticket_cc_emails = ', '.join(ticket.get('ticket_cc_emails', [])) or 'N/A'
-                ticket_bcc_emails = ', '.join(ticket.get('ticket_bcc_emails', [])) or 'N/A'
-
-                # Otros atributos
-                email_config_id = ticket.get('email_config_id', 'N/A')
-                responder_id = ticket.get('responder_id', 'N/A')
+                tags_str = ', '.join(unique_tags) if unique_tags else 'Sin etiquetas'
 
                 ws.append([
-                    ticket_id, subject, status, priority, type_ticket, source,
-                    requester_email, support_email, requester_id,
-                    cc_emails, reply_cc_emails, fwd_emails,
-                    tags_str, group_id, company_id, product_id,
-                    created_at, updated_at, due_by, fr_due_by,
-                    fr_escalated, is_escalated, spam, description,
-                    consulta_inicial, respuestas, total_respuestas, custom_fields_str, ticket_cc_emails, ticket_bcc_emails,
-                    email_config_id, responder_id
+                    subject, requester_email, description, tags_str
                 ])
 
             # Ajustar ancho de columnas automáticamente
@@ -453,13 +509,13 @@ class FreshdeskAPIClient:
                 for cell in row:
                     cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
-            # Crear hoja de descripciones
-            self._create_descriptions_sheet(wb)
-
             # Guardar archivo
             wb.save(filename)
-            print(f"Tickets exportados a {filename} ({len(tickets)} tickets)")
-            print("✓ Hoja 'Descripción de Columnas' incluida automáticamente")
+            tickets_incluidos = len(tickets) - tickets_excluidos
+            print(f"Tickets exportados a {filename}")
+            print(f"  Total obtenido: {len(tickets)}")
+            print(f"  Excluidos por dominio: {tickets_excluidos}")
+            print(f"  Incluidos en Excel: {tickets_incluidos}")
             return filename
 
         except Exception as e:
@@ -467,31 +523,67 @@ class FreshdeskAPIClient:
             return None
 
 
-def main():
-    """Ejecuta el flujo completo"""
+def main(fecha_inicio: str = None, fecha_fin: str = None, excluded_domains: list = None):
+    """
+    Ejecuta el flujo completo de obtención y limpieza de tickets
 
-    # Configuración Freshdesk
-    FRESHDESK_DOMAIN = "danalytics.freshdesk.com"  # Reemplaza
-    FRESHDESK_API_KEY = "0G14GdDzGCHpes14nhky"  # Reemplaza
+    Args:
+        fecha_inicio: Fecha de inicio en formato 'YYYY-MM-DD' (opcional).
+                     Obtiene tickets actualizados desde esta fecha
+        fecha_fin: Fecha de fin en formato 'YYYY-MM-DD' (opcional).
+                  Usada para iterar por rango de fechas
+        excluded_domains: Lista de dominios a excluir del Email Solicitante.
+                         Por defecto: ['freshdesk.com', 'sentry.com', 'mail.rollbar.com']
+    """
+
+    # Configuración desde variables de entorno
+    FRESHDESK_DOMAIN = os.getenv('FRESHDESK_DOMAIN', 'danalytics.freshdesk.com')
+    FRESHDESK_API_KEY = os.getenv('FRESHDESK_API_KEY', '0G14GdDzGCHpes14nhky')
+    CONTACTS_CSV_PATH = os.getenv('CONTACTS_CSV_PATH', './contactos.csv')
+    TICKETS_XLSX_PATH = os.getenv('TICKETS_XLSX_PATH', './tickets_limpios.xlsx')
 
     print("=== GENERANDO REPORTE DE TICKETS FRESHDESK ===\n")
 
     client = FreshdeskAPIClient(domain=FRESHDESK_DOMAIN, api_key=FRESHDESK_API_KEY)
 
-    # 1. Obtener todos los contactos primero
-    print("Obteniendo todos los contactos...")
-    contacts_dict = client.get_all_contacts()
+    # 1. Cargar contactos desde CSV o descargar si no existe
+    print("Verificando contactos...")
+
+    # Intentar cargar desde CSV
+    contacts_dict = client._load_contacts_from_csv(CONTACTS_CSV_PATH)
+
+    # Si no existe el CSV, descargar desde API
+    if not contacts_dict:
+        print("Descargando contactos desde Freshdesk API...")
+        contacts_dict = client.get_all_contacts()
+        # Guardar para futuras ejecuciones
+        client._save_contacts_to_csv(contacts_dict, CONTACTS_CSV_PATH)
     print()
 
-    # 2. Obtener todos los tickets
-    print("Obteniendo todos los tickets...")
-    tickets = client.get_all_tickets()
-    print(f"Total de tickets obtenidos: {len(tickets)}\n")
+    # 2. Obtener tickets (con filtro por fecha de creación si se especifica)
+    if fecha_inicio or fecha_fin:
+        print(f"\nObteniendo tickets y filtrando por fecha de creación...")
+        if fecha_inicio:
+            print(f"  Desde: {fecha_inicio}")
+        if fecha_fin:
+            print(f"  Hasta: {fecha_fin}")
+        print()
 
-    # 3. Exportar a Excel con el diccionario de contactos
-    client.export_to_excel(tickets, contacts_dict=contacts_dict, filename="tickets_freshdesk.xlsx")
-    print("¡Listo! El archivo se creó en esta carpeta.")
+    tickets = client.get_all_tickets(fecha_inicio=fecha_inicio, fecha_fin=fecha_fin)
+    print(f"\nTotal de tickets obtenidos (en rango): {len(tickets)}\n")
+
+    # 3. Exportar a Excel con filtros
+    if excluded_domains is None:
+        excluded_domains = ['freshdesk', 'sentry', 'mail.rollbar', 'rollbar']
+
+    client.export_to_excel(
+        tickets,
+        contacts_dict=contacts_dict,
+        filename=TICKETS_XLSX_PATH,
+        excluded_domains=excluded_domains
+    )
+    print("¡Listo! El archivo se creó en la carpeta ml_predicciones.")
 
 
 if __name__ == "__main__":
-    main()
+    main('2025-01-01')  # Puedes ajustar las fechas aquí
