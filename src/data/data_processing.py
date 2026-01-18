@@ -480,7 +480,10 @@ class FreshdeskAPIClient:
                 'danalyticspro.co',                                           # Interno
                 'anthropic', 'claude',                                        # IA / Bots
                 'communication.microsoft', 'github', 'freshworks',            # Notificaciones
-                'cursowebinario', 'email.vidiq', 'icloud'                     # Spam / Personales
+                
+                 # Spam / Personales
+                'cursowebinario', 'email.vidiq', 'icloud', 'no-reply@accounts.google.com', 
+                'noreply@tm.openai.com', 'noreply@tm.openai.com', 'chat-noreply@google.com'
             ]
 
             # Si el usuario pasa una lista vacía o None, usamos la por defecto.
