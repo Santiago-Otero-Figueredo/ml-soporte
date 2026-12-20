@@ -168,27 +168,48 @@ class FreshdeskAPIClient:
         print(f"Total de contactos cargados: {len(contacts_dict)}")
         return contacts_dict
 
-    def get_all_tickets(self, per_page: int = 100) -> list:
+    def get_all_tickets(self, per_page: int = 100, fecha_inicio: str = None, fecha_fin: str = None) -> list:
         """
-        Obtiene TODOS los tickets paginando automáticamente
+        Obtiene TODOS los tickets paginando automáticamente y filtrando por rango de fechas.
 
         Args:
             per_page: Tickets por página (máximo 100)
+            fecha_inicio: Fecha de inicio en formato 'YYYY-MM-DD' (opcional)
+            fecha_fin: Fecha de fin en formato 'YYYY-MM-DD' (opcional)
 
         Returns:
             Lista con todos los tickets
         """
+        import time
+
         all_tickets = []
         page = 1
 
+        print(f"Obteniendo todos los tickets...")
+
+        # Preparar fecha para la API (formato ISO8601)
+        api_updated_since = None
+        if fecha_inicio:
+            print(f"Filtrando por created_at >= {fecha_inicio}")
+            api_updated_since = f"{fecha_inicio}T00:00:00Z"
+
+        if fecha_fin:
+            print(f"Filtrando por created_at <= {fecha_fin}")
+        print()
+
+        url = f"{self.base_url}/tickets"
+
         while True:
             print(f"Obteniendo página {page}...")
-            url = f"{self.base_url}/tickets"
             params = {
                 'page': page,
                 'per_page': per_page,
                 'include': 'description'
             }
+
+            # Inyectar updated_since para saltar el límite de 30 días
+            if api_updated_since:
+                params['updated_since'] = api_updated_since
 
             try:
                 response = requests.get(
@@ -198,6 +219,12 @@ class FreshdeskAPIClient:
                     params=params,
                     timeout=10
                 )
+
+                # Manejar rate limit
+                if response.status_code == 429:
+                    print("Rate limit alcanzado, esperando 60s...")
+                    time.sleep(60)
+                    continue
 
                 # Verificar status code
                 if response.status_code == 401:
@@ -218,15 +245,34 @@ class FreshdeskAPIClient:
                 if isinstance(data, list):
                     tickets_list = data
                 else:
-                    # Por si acaso, intentar obtener de una llave
                     tickets_list = data.get('tickets', [])
 
                 if not tickets_list or len(tickets_list) == 0:
                     print(f"Página {page}: Sin tickets encontrados (fin de resultados)")
                     break
 
+                # Filtrar por fecha de creación en memoria
+                for ticket in tickets_list:
+                    created_at = ticket.get('created_at', '')
+                    if created_at:
+                        fecha_creacion = created_at.split('T')[0]
+
+                        # Verificar si está dentro del rango
+                        if fecha_inicio and fecha_creacion < fecha_inicio:
+                            continue
+                        if fecha_fin and fecha_creacion > fecha_fin:
+                            continue
+
+                        all_tickets.append(ticket)
+                    else:
+                        all_tickets.append(ticket)
+
+                # Control de paginación: si devuelve menos tickets, es la última página
+                if len(tickets_list) < per_page:
+                    print(f"Página {page}: {len(tickets_list)} tickets. Fin de paginación.")
+                    break
+
                 print(f"Página {page}: {len(tickets_list)} tickets obtenidos")
-                all_tickets.extend(tickets_list)
                 page += 1
 
             except requests.exceptions.RequestException as e:
@@ -236,6 +282,7 @@ class FreshdeskAPIClient:
                 print(f"Error inesperado: {e}")
                 break
 
+        print(f"\nTotal de tickets en rango: {len(all_tickets)}")
         return all_tickets
 
     def _create_descriptions_sheet(self, wb: Workbook):
@@ -467,14 +514,28 @@ class FreshdeskAPIClient:
             return None
 
 
-def main():
-    """Ejecuta el flujo completo"""
+def main(fecha_inicio: str = None, fecha_fin: str = None):
+    """
+    Ejecuta el flujo completo
+
+    Args:
+        fecha_inicio: Fecha de inicio en formato 'YYYY-MM-DD' (opcional)
+        fecha_fin: Fecha de fin en formato 'YYYY-MM-DD' (opcional)
+    """
 
     # Configuración Freshdesk
     FRESHDESK_DOMAIN = "danalytics.freshdesk.com"  # Reemplaza
     FRESHDESK_API_KEY = "0G14GdDzGCHpes14nhky"  # Reemplaza
 
     print("=== GENERANDO REPORTE DE TICKETS FRESHDESK ===\n")
+
+    if fecha_inicio or fecha_fin:
+        print(f"Configuración de fechas:")
+        if fecha_inicio:
+            print(f"  Inicio: {fecha_inicio}")
+        if fecha_fin:
+            print(f"  Fin: {fecha_fin}")
+        print()
 
     client = FreshdeskAPIClient(domain=FRESHDESK_DOMAIN, api_key=FRESHDESK_API_KEY)
 
@@ -483,9 +544,8 @@ def main():
     contacts_dict = client.get_all_contacts()
     print()
 
-    # 2. Obtener todos los tickets
-    print("Obteniendo todos los tickets...")
-    tickets = client.get_all_tickets()
+    # 2. Obtener todos los tickets (con filtro de fechas si se especifica)
+    tickets = client.get_all_tickets(fecha_inicio=fecha_inicio, fecha_fin=fecha_fin)
     print(f"Total de tickets obtenidos: {len(tickets)}\n")
 
     # 3. Exportar a Excel con el diccionario de contactos
@@ -494,4 +554,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Configura aquí las fechas (formato: 'YYYY-MM-DD')
+    FECHA_INICIO = "2020-01-01"  # Desde esta fecha
+    FECHA_FIN = None             # Hasta esta fecha (None = sin límite)
+
+    main(fecha_inicio=FECHA_INICIO, fecha_fin=FECHA_FIN)
